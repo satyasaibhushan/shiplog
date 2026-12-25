@@ -139,21 +139,6 @@ export type AppPhase =
   | "done"
   | "error";
 
-export const SCOPE_OPTIONS = [
-  { value: "merged-prs", label: "Merged PRs", description: "Completed, shipped work" },
-  { value: "open-prs", label: "Open PRs", description: "Work in progress" },
-  { value: "closed-prs", label: "Closed PRs", description: "Abandoned / rejected" },
-  { value: "direct-commits", label: "Direct commits", description: "Pushes without a PR" },
-] as const;
-
-export const DATE_PRESETS = [
-  { label: "Last 7 days", days: 7 },
-  { label: "Last 30 days", days: 30 },
-  { label: "This quarter", days: 90 },
-  { label: "Last 6 months", days: 180 },
-  { label: "This year", days: 365 },
-] as const;
-
 // ── Atlas workspace types ─────────────────────────────────────────────────
 
 export type SummaryParentKind = "log" | "rollup" | "pr" | "orphan";

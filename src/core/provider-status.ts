@@ -1,8 +1,6 @@
 import { fetchModelBridgeProviders } from "./model-bridge.ts";
 import {
   LLM_PROVIDERS,
-  getDefaultModel,
-  getProviderModels as getConfiguredProviderModels,
   mergeProviderModels,
   normalizeProviderId,
   type LLMModelOption,
@@ -110,17 +108,4 @@ export async function resolveAvailableProvider(
     throw new Error(`No ModelBridge provider is ready. ${detail}`);
   }
   return available.id;
-}
-
-export async function getAvailableModelsForProvider(
-  provider: SupportedLLMProvider,
-): Promise<LLMModelOption[]> {
-  const status = await getProviderStatus();
-  const models = status[provider].models;
-  return models.length > 0 ? models : getConfiguredProviderModels(provider);
-}
-
-export async function getDefaultAvailableModel(provider: SupportedLLMProvider): Promise<string> {
-  const models = await getAvailableModelsForProvider(provider);
-  return models[0]?.id ?? getDefaultModel(provider);
 }

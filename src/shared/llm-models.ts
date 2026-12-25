@@ -131,27 +131,3 @@ export function mergeProviderModels(
 export function getDefaultModel(provider: SupportedLLMProvider): string {
   return getProviderModels(provider)[0]?.id ?? "";
 }
-
-export function isSupportedProvider(value: string): value is SupportedLLMProvider {
-  return SUPPORTED_LLM_PROVIDERS.includes(value as SupportedLLMProvider);
-}
-
-export function isModelSupportedForProvider(
-  provider: SupportedLLMProvider,
-  model: string | undefined,
-): boolean {
-  if (!model) return false;
-  return getProviderModels(provider).some((entry) => entry.id === model);
-}
-
-export function normalizeProviderModel(
-  provider: string | undefined,
-  model: string | undefined,
-): { provider: SupportedLLMProvider; model: string } {
-  const resolvedProvider = normalizeProviderId(provider ?? "") ?? "claude-cli";
-  const resolvedModel = isModelSupportedForProvider(resolvedProvider, model)
-    ? model!
-    : getDefaultModel(resolvedProvider);
-
-  return { provider: resolvedProvider, model: resolvedModel };
-}

@@ -141,23 +141,6 @@ export async function withRetry<T>(
 }
 
 /**
- * Check if the user has a working internet connection.
- * Pings GitHub's API endpoint.
- */
-export async function checkConnectivity(): Promise<boolean> {
-  try {
-    const proc = Bun.spawn(["gh", "api", "/rate_limit"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const exitCode = await proc.exited;
-    return exitCode === 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Log an unexpected error at warn level, scoped so the caller can be identified.
  * Use in catch blocks where swallowing silently would hide real problems.
  */
