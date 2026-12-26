@@ -44,10 +44,8 @@ User runs CLI command
 | Dev Server + HMR   | Bun (`--hot`)                 | Built-in, no extra tooling needed             |
 | Build              | Bun (`bun build`)             | Native bundler, fast production builds        |
 | Styling            | Tailwind CSS                  | Rapid UI development                          |
-| Date Range Picker  | react-day-picker              | Lightweight, accessible                       |
 | Syntax Highlighting| react-syntax-highlighter      | Prism-based, wide language support             |
-| Markdown Rendering | react-markdown + remark       | Render LLM summaries beautifully              |
-| Charts/Timeline    | recharts                      | Simple, composable timeline visualizations     |
+| Markdown Rendering | react-markdown                | Render reports in the private hosted view     |
 | Icons              | lucide-react                  | Clean, consistent icon set                    |
 
 ### Data & Caching
