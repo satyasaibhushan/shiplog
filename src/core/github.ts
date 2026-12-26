@@ -1,8 +1,8 @@
-// GitHub data fetching via gh CLI
+// GitHub data fetching: native HTTP when a token is available, else gh CLI
 // Phase 2: GitHub Data Fetching
 
 import { and, eq, gte, lte } from "drizzle-orm";
-import { getDb } from "./cache.ts";
+import { getCacheDb, getDb } from "./cache.ts";
 import * as schema from "../db/schema.ts";
 import {
   withRetry,
@@ -13,6 +13,15 @@ import {
   getRateLimit,
 } from "./retry.ts";
 import { persistPR } from "./git-sync.ts";
+import { getGitHubToken, githubGet, githubGetAll } from "./github-http.ts";
+import {
+  PR_BATCH_SIZE,
+  batchCommitPulls,
+  batchPullRequests,
+  type BatchedPullRequest,
+  type CommitPull,
+  type RestPrCommit,
+} from "./github-batch.ts";
 import type { StoredPR } from "./datastore.ts";
 import {
   makeProgress,
@@ -218,6 +227,7 @@ async function runGh(args: string[], endpointForErrors?: string): Promise<string
         stdout: "pipe",
         stderr: "pipe",
         stdin: "ignore", // never block on a TTY prompt
+        env: process.env,
       });
 
       // Race stdout/stderr/exit against a timeout. On timeout we kill the
@@ -331,29 +341,34 @@ function buildUrl(endpoint: string, params: Record<string, string>): string {
 }
 
 /**
- * Call `gh api` for a single (non-paginated) GET endpoint.
- * Returns parsed JSON.
+ * GET a single (non-paginated) endpoint. Returns parsed JSON.
+ * `cache: false` skips ETag storage.
  */
 async function ghApi<T>(
   endpoint: string,
   params: Record<string, string> = {},
+  { cache = true }: { cache?: boolean } = {},
 ): Promise<T> {
   const url = buildUrl(endpoint, params);
-  const output = await runGh(["api", url], `GET ${endpoint}`);
+  const output = (await getGitHubToken())
+    ? (await githubGet(url, `GET ${endpoint}`, { cache })).text
+    : await runGh(["api", url], `GET ${endpoint}`);
   const trimmed = output.trim();
   if (!trimmed) return {} as T;
   return parseJsonStrict<T>(trimmed, `GET ${endpoint}`);
 }
 
 /**
- * Call `gh api --paginate` for GET endpoints that return JSON arrays.
- * Handles the edge case where paginated output is concatenated arrays.
+ * GET every page of an endpoint that returns a JSON array.
  */
 async function ghApiPaginated<T>(
   endpoint: string,
   params: Record<string, string> = {},
 ): Promise<T[]> {
   const url = buildUrl(endpoint, params);
+  if (await getGitHubToken()) {
+    return githubGetAll<T>(url, `GET ${endpoint} (paginated)`);
+  }
   const output = await runGh(["api", url, "--paginate"], `GET ${endpoint} (paginated)`);
   const trimmed = output.trim();
   if (!trimmed) return [];
@@ -602,32 +617,45 @@ export async function fetchCommits(
     }));
 }
 
-/**
- * Fetch the full diff and file list for a single commit.
- * Large diffs are truncated to stay within size limits.
- */
-export async function fetchCommitDetail(
-  repo: string,
-  sha: string,
-): Promise<{
+interface RawCommitDetail {
+  commit: {
+    message: string;
+    author: { name: string; date: string };
+  };
+  author: { login: string } | null;
+  parents?: Array<{ sha: string }>;
+  files?: Array<{
+    filename: string;
+    patch?: string;
+    status: string;
+    additions: number;
+    deletions: number;
+    changes: number;
+  }>;
+}
+
+interface CommitDetail {
   diff: string;
   files: string[];
   filesListTruncated: boolean;
   stats: CommitStats;
   isMerge: boolean;
-}> {
-  const detail = await ghApi<{
-    parents?: Array<{ sha: string }>;
-    files?: Array<{
-      filename: string;
-      patch?: string;
-      status: string;
-      additions: number;
-      deletions: number;
-      changes: number;
-    }>;
-  }>(`/repos/${repo}/commits/${sha}`);
+}
 
+/**
+ * Fetch the full diff and file list for a single commit.
+ * Large diffs are truncated to stay within size limits.
+ */
+export async function fetchCommitDetail(repo: string, sha: string): Promise<CommitDetail> {
+  return toCommitDetail(repo, sha, await fetchRawCommit(repo, sha));
+}
+
+/** Commits are immutable and cached in SQLite, so ETags would only duplicate them. */
+function fetchRawCommit(repo: string, sha: string): Promise<RawCommitDetail> {
+  return ghApi<RawCommitDetail>(`/repos/${repo}/commits/${sha}`, {}, { cache: false });
+}
+
+function toCommitDetail(repo: string, sha: string, detail: RawCommitDetail): CommitDetail {
   const isMerge = (detail.parents?.length ?? 0) >= 2;
 
   const files = detail.files ?? [];
@@ -796,7 +824,14 @@ export async function fetchPullRequests(
     }
 
     // Fetch commit SHAs for each PR (needed for grouping in Phase 3)
-    for (const item of allItems) {
+    let batch = new Map<number, BatchedPullRequest>();
+    for (const [index, item] of allItems.entries()) {
+      if (index % PR_BATCH_SIZE === 0) {
+        const numbers = allItems.slice(index, index + PR_BATCH_SIZE).map((i) => i.number);
+        batch = await batchPullRequests(repo, numbers);
+      }
+      const batched = batch.get(item.number);
+
       let state: "merged" | "open" | "closed";
       if (item.pull_request.merged_at) {
         state = "merged";
@@ -820,14 +855,12 @@ export async function fetchPullRequests(
         // without it, those PRs end up with zero commits and the UI shows
         // "No meaningful code changes found in this group".
         try {
-          const prCommits = await ghApiPaginated<{
-            sha: string;
-            author: { login: string } | null;
-            commit: { author: { name: string; email?: string } };
-          }>(
-            `/repos/${repo}/pulls/${item.number}/commits`,
-            { per_page: "100" },
-          );
+          const prCommits =
+            batched?.commits ??
+            (await ghApiPaginated<RestPrCommit>(
+              `/repos/${repo}/pulls/${item.number}/commits`,
+              { per_page: "100" },
+            ));
           commitShas = prCommits
             .filter((c) => {
               if (c.author?.login === username) return true;
@@ -850,18 +883,20 @@ export async function fetchPullRequests(
 
       // Fetch PR-level diff size (base...head). This matches what the PR page
       // shows and correctly excludes files pulled in by backmerge commits.
-      let prStats: PullRequest["stats"];
+      let prStats: PullRequest["stats"] = batched?.stats;
       try {
-        const detail = await ghApi<{
-          additions: number;
-          deletions: number;
-          changed_files: number;
-        }>(`/repos/${repo}/pulls/${item.number}`);
-        prStats = {
-          additions: detail.additions,
-          deletions: detail.deletions,
-          changedFiles: detail.changed_files,
-        };
+        if (!prStats) {
+          const detail = await ghApi<{
+            additions: number;
+            deletions: number;
+            changed_files: number;
+          }>(`/repos/${repo}/pulls/${item.number}`);
+          prStats = {
+            additions: detail.additions,
+            deletions: detail.deletions,
+            changedFiles: detail.changed_files,
+          };
+        }
       } catch (err) {
         // Same reasoning: one PR's stats being unreachable is fine; a
         // rate-limit wall will block every remaining PR, so bail.
@@ -938,6 +973,7 @@ export async function resolveOrphanCommitPRs(
       mergedAt?: string;
       shas: string[];
       openedByOther: boolean;
+      stats?: PullRequest["stats"];
     }
   >();
   let linkedToExisting = 0;
@@ -957,20 +993,15 @@ export async function resolveOrphanCommitPRs(
       );
     }
 
+    const batched = await batchCommitPulls(repo, sample.map((c) => c.sha));
+
     await mapWithConcurrency(
       sample,
       async (commit) => {
         try {
-          const prs = await ghApi<
-            Array<{
-              number: number;
-              title: string;
-              state: string;
-              merged_at: string | null;
-              created_at: string;
-              user: { login: string };
-            }>
-          >(`/repos/${repo}/commits/${commit.sha}/pulls`);
+          const prs =
+            batched.get(commit.sha) ??
+            (await ghApi<CommitPull[]>(`/repos/${repo}/commits/${commit.sha}/pulls`));
 
           if (!Array.isArray(prs) || prs.length === 0) return;
 
@@ -999,6 +1030,7 @@ export async function resolveOrphanCommitPRs(
               mergedAt: pr.merged_at ?? undefined,
               shas: [],
               openedByOther: pr.user?.login !== username,
+              stats: pr.stats,
             });
           }
           newPRs.get(prId)!.shas.push(commit.sha);
@@ -1035,18 +1067,20 @@ export async function resolveOrphanCommitPRs(
   const result: PullRequest[] = await mapWithConcurrency(
     newPRList,
     async ([prId, info]) => {
-      let stats: PullRequest["stats"];
+      let stats: PullRequest["stats"] = info.stats;
       try {
-        const detail = await ghApi<{
-          additions: number;
-          deletions: number;
-          changed_files: number;
-        }>(`/repos/${info.repo}/pulls/${info.number}`);
-        stats = {
-          additions: detail.additions,
-          deletions: detail.deletions,
-          changedFiles: detail.changed_files,
-        };
+        if (!stats) {
+          const detail = await ghApi<{
+            additions: number;
+            deletions: number;
+            changed_files: number;
+          }>(`/repos/${info.repo}/pulls/${info.number}`);
+          stats = {
+            additions: detail.additions,
+            deletions: detail.deletions,
+            changedFiles: detail.changed_files,
+          };
+        }
       } catch (err) {
         const gh = asGitHubApiError(err);
         if (gh?.isFatal) throw err;
@@ -1122,7 +1156,7 @@ function getCachedCommit(sha: string): Commit | null {
  * Uses INSERT OR IGNORE — existing commits are not overwritten.
  */
 function cacheCommit(commit: Commit): void {
-  const db = getDb();
+  const db = getCacheDb();
   db.insert(schema.commits)
     .values({
       sha: commit.sha,
@@ -1634,15 +1668,8 @@ export async function fetchContributions(
 
           try {
             // Fetch commit metadata + diff
-            const detail = await fetchCommitDetail(repo, sha);
-            const meta = await ghApi<{
-              sha: string;
-              commit: {
-                message: string;
-                author: { name: string; date: string };
-              };
-              author: { login: string } | null;
-            }>(`/repos/${repo}/commits/${sha}`);
+            const meta = await fetchRawCommit(repo, sha);
+            const detail = toCommitDetail(repo, sha, meta);
 
             const commit: Commit = {
               sha,

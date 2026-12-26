@@ -6,6 +6,8 @@ import * as schema from "../db/schema.ts";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _sqlite: Database | null = null;
+let _cacheDb: ReturnType<typeof drizzle> | null = null;
+let _cacheSqlite: Database | null = null;
 
 /**
  * Initialize the SQLite database and create tables if they don't exist.
@@ -213,6 +215,19 @@ export function initDb() {
     )`,
   );
 
+  run(
+    "http_cache table",
+    `CREATE TABLE IF NOT EXISTS http_cache (
+      url TEXT PRIMARY KEY,
+      etag TEXT NOT NULL,
+      link TEXT,
+      body TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+  );
+  // Entries for date ranges nobody revisits would otherwise pile up.
+  run("http_cache prune", "DELETE FROM http_cache WHERE updated_at < unixepoch() - 30 * 86400");
+
   run("idx_commits_repo", `CREATE INDEX IF NOT EXISTS idx_commits_repo ON commits(repo)`);
   run("idx_commits_patch_id", `CREATE INDEX IF NOT EXISTS idx_commits_patch_id ON commits(patch_id)`);
   run("idx_commits_date", `CREATE INDEX IF NOT EXISTS idx_commits_date ON commits(date)`);
@@ -244,9 +259,29 @@ export function getDb() {
 }
 
 /**
+ * Second connection for rows GitHub can resend (commits, ETags). It skips the
+ * fsync per insert, so a power cut may drop the last few. Saved reports stay on
+ * the main connection with full durability.
+ */
+export function getCacheDb() {
+  if (!_cacheDb) {
+    getDb(); // creates the schema
+    _cacheSqlite = new Database(getDbPath());
+    _cacheSqlite.run("PRAGMA synchronous = NORMAL");
+    _cacheDb = drizzle(_cacheSqlite, { schema });
+  }
+  return _cacheDb;
+}
+
+/**
  * Close the database connection. Call on shutdown.
  */
 export function closeDb() {
+  if (_cacheSqlite) {
+    _cacheSqlite.close();
+    _cacheSqlite = null;
+    _cacheDb = null;
+  }
   if (_sqlite) {
     _sqlite.close();
     _sqlite = null;

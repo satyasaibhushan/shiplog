@@ -52,6 +52,9 @@ const env = {
   MODELBRIDGE_URL: `http://127.0.0.1:${BRIDGE_PORT}`,
   MODELBRIDGE_STUB_PORT: String(BRIDGE_PORT),
   GIT_CONFIG_NOSYSTEM: "1",
+  // Either token would send shiplog to the real API instead of the `gh` stub.
+  GH_TOKEN: "",
+  GITHUB_TOKEN: "",
 };
 mkdirSync(env.HOME, { recursive: true });
 // The repos route reads the local git email; keep it fictional too.

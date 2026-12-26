@@ -125,3 +125,12 @@ export const summaryDeps = sqliteTable(
     }),
   }),
 );
+
+// ETag revalidation cache for GitHub GET responses — machine-local, NOT synced.
+export const httpCache = sqliteTable("http_cache", {
+  url: text("url").primaryKey(),
+  etag: text("etag").notNull(),
+  link: text("link"),
+  body: text("body").notNull(),
+  updatedAt: integer("updated_at").notNull(), // unix seconds
+});

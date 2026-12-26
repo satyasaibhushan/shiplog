@@ -172,7 +172,7 @@ engineering work:
 
 ```
 You run shiplog
-  → Fetches your GitHub repos via `gh` CLI
+  → Fetches your GitHub repos over HTTPS with your `gh` token
   → You select date range, repos, scope
   → Fetches commits + PRs + diffs
   → Deduplicates by patch-id (catches cherry-picks)
