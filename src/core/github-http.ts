@@ -182,10 +182,18 @@ const NEGOTIATION_FAILURES = new Set([
   "EPROTO", // 1.5
 ]);
 
+// ConnectionRefused can also be a transient outage, so fall back for the single
+// request without permanently pinning the origin to HTTP/1.1.
+const PIN_HTTP1_FAILURES = new Set([
+  "HTTP2Unsupported",
+  "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+  "EPROTO",
+]);
+
 /**
  * Fetch over HTTP/2, dropping to HTTP/1.1 for an origin that cannot negotiate
- * it. An origin is only written off once HTTP/1.1 gets through, since some of
- * those codes also mean a real outage. Other failures pass straight through.
+ * it. An origin is only written off once HTTP/1.1 gets through on an explicit
+ * protocol/TLS negotiation error. Other failures pass straight through.
  */
 export function createPooledFetch(doFetch: Fetch = (url, init) => fetch(url, init)): Fetch {
   const http1Origins = new Set<string>();
@@ -199,9 +207,10 @@ export function createPooledFetch(doFetch: Fetch = (url, init) => fetch(url, ini
     try {
       return await speak(url, init, "http2");
     } catch (err) {
-      if (!NEGOTIATION_FAILURES.has((err as { code?: string }).code ?? "")) throw err;
+      const code = (err as { code?: string }).code ?? "";
+      if (!NEGOTIATION_FAILURES.has(code)) throw err;
       const response = await speak(url, init, "http1.1");
-      http1Origins.add(origin);
+      if (PIN_HTTP1_FAILURES.has(code)) http1Origins.add(origin);
       return response;
     }
   };
@@ -213,6 +222,7 @@ interface RawResponse {
   status: number;
   headers: Headers;
   text: string;
+  finalUrl: string;
 }
 
 interface SendOptions {
@@ -243,6 +253,8 @@ async function send(url: string, token: string, options: SendOptions): Promise<R
   for (let redirects = 0; ; redirects++) {
     const { origin } = new URL(target);
     if (origin !== transport.origin) throw refuse(`Refusing to send credentials to ${origin}`);
+    // Re-check shared pause before every hop, including redirects.
+    await waitOutPause(signal);
 
     let response: Response;
     let text: string;
@@ -268,7 +280,7 @@ async function send(url: string, token: string, options: SendOptions): Promise<R
 
     const location = response.headers.get("location");
     if (!REDIRECT_STATUSES.has(response.status) || location === null) {
-      return { status: response.status, headers: response.headers, text };
+      return { status: response.status, headers: response.headers, text, finalUrl: target };
     }
     if (redirects >= MAX_REDIRECTS) throw refuse("Too many redirects");
     // Only 307 and 308 keep the method and body.
@@ -458,6 +470,7 @@ interface GetOptions {
 interface Page {
   text: string;
   link: string | null;
+  finalUrl: string;
   /** Fingerprint of the token that was answered. */
   credential: string;
 }
@@ -476,26 +489,26 @@ async function getUrl(
 ): Promise<Page> {
   const { cache = true, paginated, revalidate, signal } = options;
   const answer = await request(url, { endpoint, revalidate: cache && revalidate, signal });
-  const { credential, cached } = answer;
+  const { credential, cached, finalUrl } = answer;
   const link = answer.headers.get("link");
 
   if (answer.status === 304 && cached) {
     if (link === null) {
       // Without a Link header a 304 cannot say whether more pages exist now.
-      if (paginated && mayHaveNextPage(url, cached)) {
+      if (paginated && mayHaveNextPage(finalUrl, cached)) {
         return getUrl(url, endpoint, { ...options, revalidate: false });
       }
-      return { text: cached.body, link: cached.link, credential };
+      return { text: cached.body, link: cached.link, finalUrl, credential };
     }
     if (link !== cached.link) writeCached({ ...cached, link });
-    return { text: cached.body, link, credential };
+    return { text: cached.body, link, finalUrl, credential };
   }
 
   const etag = answer.headers.get("etag");
   if (cache && etag && answer.text.length <= MAX_CACHED_BODY_CHARS) {
     writeCached({ url, credential, etag, link, body: answer.text });
   }
-  return { text: answer.text, link, credential };
+  return { text: answer.text, link, finalUrl, credential };
 }
 
 function apiUrl(path: string): string {
@@ -524,7 +537,7 @@ export async function githubGetAll<T>(
 
     const next = page.link?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
     if (!next) return items;
-    url = new URL(next, url).toString();
+    url = new URL(next, page.finalUrl).toString();
     // Failing loudly beats returning a list that is silently short.
     if (visited.has(url)) {
       throw new GitHubApiError("other", `Pagination loops back to ${url}`, endpoint);

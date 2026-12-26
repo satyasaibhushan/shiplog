@@ -479,6 +479,91 @@ describe("credentials stay with their origin", () => {
     expect(requests[1]!.headers.get("authorization")).toBe("Bearer test-token");
   });
 
+  test("relative Link headers after a redirect resolve against the final URL", async () => {
+    useStub({
+      intercept: (_request, url) => {
+        if (url.pathname === "/old") {
+          return new Response(null, { status: 301, headers: { location: "/canonical" } });
+        }
+        if (url.pathname === "/canonical" && !url.search) {
+          return Response.json([1], { headers: { link: '<?page=2>; rel="next"' } });
+        }
+        if (url.pathname === "/canonical" && url.search === "?page=2") {
+          return Response.json([2]);
+        }
+        return Response.json({ message: "Not Found" }, { status: 404 });
+      },
+    });
+    expect(await githubGetAll<number>("/old", "GET /old")).toEqual([1, 2]);
+  });
+
+  test("redirect hops wait out a shared rate-limit pause", async () => {
+    let pauseSetAt = 0;
+    let hopAt = 0;
+    let limitHits = 0;
+    let releaseRedirect!: () => void;
+    const atRedirect = new Promise<void>((resolve) => {
+      releaseRedirect = resolve;
+    });
+    let hitPause!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      hitPause = resolve;
+    });
+
+    useStub({
+      intercept: async (_request, url) => {
+        if (url.pathname === "/hop") {
+          releaseRedirect();
+          await paused;
+          return new Response(null, { status: 302, headers: { location: "/landed" } });
+        }
+        if (url.pathname === "/limit") {
+          limitHits++;
+          if (limitHits === 1) {
+            pauseSetAt = Date.now();
+            return Response.json(
+              { message: "secondary limit" },
+              { status: 403, headers: { "retry-after": "0.2" } },
+            );
+          }
+          return Response.json({ ok: true });
+        }
+        if (url.pathname === "/landed") {
+          hopAt = Date.now();
+          return Response.json({ ok: true });
+        }
+        return undefined;
+      },
+    });
+
+    const redirectReq = githubGet("/hop", "GET /hop");
+    await atRedirect;
+    const limitReq = githubGet("/limit", "GET /limit");
+    // Let /limit return 403 and set pausedUntil before /hop receives its 302.
+    await Bun.sleep(40);
+    hitPause();
+    await Promise.all([redirectReq, limitReq]);
+    expect(hopAt - pauseSetAt).toBeGreaterThanOrEqual(160);
+  });
+
+  test("transient ConnectionRefused falls back once without permanently pinning HTTP/1.1", async () => {
+    const seen: string[] = [];
+    let attempt = 0;
+    const pooled = createPooledFetch(async (_url, init) => {
+      const proto = (init as { protocol?: string }).protocol ?? "default";
+      seen.push(proto);
+      attempt++;
+      if (attempt === 1) {
+        const err = Object.assign(new Error("refused"), { code: "ConnectionRefused" });
+        throw err;
+      }
+      return new Response("ok");
+    });
+    await pooled("https://api.example.test/a", {});
+    await pooled("https://api.example.test/b", {});
+    expect(seen).toEqual(["http2", "http1.1", "http2"]);
+  });
+
   test.each([
     ["redirect", 301, (to: string) => ({ location: `${to}/stolen` })],
     ["pagination link", 200, (to: string) => ({ link: `<${to}/stolen>; rel="next"` })],
@@ -585,7 +670,6 @@ describe("HTTP/2 fallback", () => {
 
   test.each([
     "HTTP2Unsupported",
-    "ConnectionRefused",
     "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
     "EPROTO",
   ])("speaks HTTP/1.1 only to the origin that failed with %s", async (code) => {
