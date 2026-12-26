@@ -2,7 +2,7 @@
 // POST /api/rollups) and the `shiplog report` CLI subcommand all delegate
 // here so the persisted entities are identical regardless of entry point.
 
-import { join } from "path";
+import { assetPath } from "./assets.ts";
 import { fetchContributions } from "./github.ts";
 import { deduplicateCommits, remapPullRequestCommits } from "./dedup.ts";
 import { groupCommits } from "./grouping.ts";
@@ -32,10 +32,9 @@ import { fingerprint, singleFlight } from "./report-identity.ts";
 import { appendReportVersion } from "./report-version.ts";
 import { dateWindow, reportWindow, type ReportKind, type ReportTimezone } from "./report-period.ts";
 
-const PROMPTS_DIR = join(import.meta.dir, "../../prompts");
 
 async function loadPrompt(name: string): Promise<string> {
-  const file = Bun.file(join(PROMPTS_DIR, `${name}.txt`));
+  const file = Bun.file(assetPath(`prompts/${name}.txt`));
   return file.text();
 }
 

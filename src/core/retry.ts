@@ -70,6 +70,27 @@ export interface RetryOptions {
   onRetry?: (attempt: number, error: Error, delayMs: number) => void;
   /** Custom predicate to decide if an error is retryable (default: checks common transient errors) */
   isRetryable?: (error: Error) => boolean;
+  /** Cancels the backoff sleep and any further attempt. */
+  signal?: AbortSignal;
+}
+
+/** Sleep that rejects with the signal's reason as soon as it aborts. */
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 const DEFAULT_RETRYABLE_PATTERNS = [
@@ -116,6 +137,7 @@ export async function withRetry<T>(
     baseDelay = 1000,
     onRetry,
     isRetryable = isRetryableError,
+    signal,
   } = options;
 
   let lastError: Error | undefined;
@@ -127,13 +149,13 @@ export async function withRetry<T>(
       lastError = err instanceof Error ? err : new Error(String(err));
 
       // Don't retry if we've exhausted attempts or error isn't retryable
-      if (attempt === maxRetries || !isRetryable(lastError)) {
+      if (attempt === maxRetries || signal?.aborted || !isRetryable(lastError)) {
         break;
       }
 
       const delay = baseDelay * Math.pow(2, attempt) + Math.random() * 500;
       onRetry?.(attempt + 1, lastError, delay);
-      await new Promise((r) => setTimeout(r, delay));
+      await abortableSleep(delay, signal);
     }
   }
 

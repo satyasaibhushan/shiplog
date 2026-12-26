@@ -15,7 +15,7 @@ User runs CLI command
   → Spins up local web server
   → Opens browser at http://localhost:<port>
   → User selects date range, repos, scope
-  → Fetches GitHub data via `gh` CLI
+  → Fetches GitHub data over HTTPS with the `gh` token
   → Deduplicates commits by patch-id
   → Groups into PRs + orphan clusters
   → Summarizes through ModelBridge (map-reduce)
@@ -44,10 +44,8 @@ User runs CLI command
 | Dev Server + HMR   | Bun (`--hot`)                 | Built-in, no extra tooling needed             |
 | Build              | Bun (`bun build`)             | Native bundler, fast production builds        |
 | Styling            | Tailwind CSS                  | Rapid UI development                          |
-| Date Range Picker  | react-day-picker              | Lightweight, accessible                       |
 | Syntax Highlighting| react-syntax-highlighter      | Prism-based, wide language support             |
-| Markdown Rendering | react-markdown + remark       | Render LLM summaries beautifully              |
-| Charts/Timeline    | recharts                      | Simple, composable timeline visualizations     |
+| Markdown Rendering | react-markdown                | Render reports in the private hosted view     |
 | Icons              | lucide-react                  | Clean, consistent icon set                    |
 
 ### Data & Caching
@@ -62,7 +60,7 @@ User runs CLI command
 
 | Tool         | Purpose                        | Required? |
 | ------------ | ------------------------------ | --------- |
-| `gh` CLI     | GitHub API access (user's auth)| Yes       |
+| `gh` CLI     | GitHub auth (token source)     | Yes       |
 | ModelBridge  | Shared model-provider gateway  | Yes       |
 | Provider     | CLI subscription or API key    | One ready |
 
@@ -93,8 +91,8 @@ User runs CLI command
 │         ┌──────────────────────────┼───────────┐     │
 │         │              │           │            │     │
 │    ┌────▼─────┐  ┌─────▼────┐ ┌───▼──────┐         │
-│    │  gh CLI  │  │ModelBridge│ │  SQLite  │          │
-│    │ (GitHub) │  │  service  │ │  Cache   │          │
+│    │  GitHub  │  │ModelBridge│ │  SQLite  │          │
+│    │   API    │  │  service  │ │  Cache   │          │
 │    └──────────┘  └──────────┘ └──────────┘          │
 │                                                      │
 └─────────────────────────────────────────────────────┘
@@ -107,12 +105,22 @@ User runs CLI command
 ### 1. GitHub Data Fetching
 
 ```
-gh api → REST/GraphQL endpoints
+GitHub REST + GraphQL endpoints (see "GitHub transport")
   → List user's repos & orgs
   → Fetch commits in date range
   → Fetch PRs (merged/open/closed based on scope)
   → Fetch diffs for each commit
 ```
+
+#### GitHub transport
+
+- The token comes from `GH_TOKEN` / `GITHUB_TOKEN`, else one `gh auth token` per process, re-read once after a 401.
+- Requests use pooled `fetch` (HTTP/2, or HTTP/1.1 for an origin that cannot negotiate it), at most 8 at a time. Rate-limit pauses of up to a minute are waited out, and a limit that names no time gets a full minute.
+- The token is only attached to `api.github.com`. Redirects are followed by hand and refused if they leave it, as are pagination links. No setting or environment variable changes the host; tests and the benchmark inject a local stub in code, together with a made-up token.
+- GET responses are revalidated by ETag from the `http_cache` table, keyed by URL and a truncated token hash so one account never reads another's entry, and a 304 costs no primary rate limit. Commit details are immutable and already in `commits`, so they are not stored twice.
+- PR size and commits are asked over GraphQL in batches, and REST answers whatever a batch cannot. Which PR a direct commit belongs to is always asked of REST, because GraphQL differs off the default branch.
+- With no token, or `GH_HOST` naming an Enterprise host, every request goes through a `gh api` subprocess instead.
+- `bun scripts/bench-github-sync.ts` compares the two paths against a local stub.
 
 ### 2. Deduplication Pipeline
 
@@ -265,7 +273,7 @@ The prompts should instruct the LLM to:
 │   │       └── summary.ts      # POST /api/summary — trigger summarization
 │   │
 │   ├── core/                   # Business logic
-│   │   ├── github.ts           # GitHub data fetching via gh CLI
+│   │   ├── github.ts           # GitHub data fetching
 │   │   ├── dedup.ts            # Patch-id deduplication
 │   │   ├── grouping.ts         # PR grouping + orphan clustering
 │   │   ├── filter.ts           # Diff filtering (lock files, generated, etc.)
