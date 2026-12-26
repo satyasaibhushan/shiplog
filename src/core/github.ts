@@ -1153,24 +1153,29 @@ function getCachedCommit(sha: string): Commit | null {
 
 /**
  * Cache a commit with its diff and file list.
- * Uses INSERT OR IGNORE — existing commits are not overwritten.
+ * Uses INSERT OR IGNORE — existing commits are not overwritten. A failed write
+ * only costs a refetch next time, so it never discards the fetched commit.
  */
 function cacheCommit(commit: Commit): void {
-  const db = getCacheDb();
-  db.insert(schema.commits)
-    .values({
-      sha: commit.sha,
-      repo: commit.repo,
-      message: commit.message,
-      author: commit.author,
-      date: commit.date,
-      diff: commit.diff ?? null,
-      files: commit.files ? JSON.stringify(commit.files) : null,
-      statsJson: commit.stats ? JSON.stringify(commit.stats) : null,
-      isMerge: commit.isMerge ? 1 : 0,
-    })
-    .onConflictDoNothing()
-    .run();
+  try {
+    getCacheDb()
+      .insert(schema.commits)
+      .values({
+        sha: commit.sha,
+        repo: commit.repo,
+        message: commit.message,
+        author: commit.author,
+        date: commit.date,
+        diff: commit.diff ?? null,
+        files: commit.files ? JSON.stringify(commit.files) : null,
+        statsJson: commit.stats ? JSON.stringify(commit.stats) : null,
+        isMerge: commit.isMerge ? 1 : 0,
+      })
+      .onConflictDoNothing()
+      .run();
+  } catch (err) {
+    warnOnError(`cacheCommit[${commit.sha.slice(0, 7)}]`, err);
+  }
 }
 
 /**

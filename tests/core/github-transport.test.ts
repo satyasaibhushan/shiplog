@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeDb } from "../../src/core/cache.ts";
+import { closeDb, getCacheDb, getDb, initDb } from "../../src/core/cache.ts";
 import {
   __resetGitHubHttpForTests,
   githubGet,
@@ -363,6 +363,56 @@ describe("GraphQL batching", () => {
     expect(requests.map((r) => r.path)).toContain(
       `/repos/${STUB_REPO}/pulls/1/commits?per_page=100`,
     );
+  });
+});
+
+describe("SQLite cache", () => {
+  /** Hold the write lock from another process, then let go. */
+  async function lockBriefly(file: string): Promise<void> {
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `const { Database } = require("bun:sqlite");
+         const db = new Database(${JSON.stringify(file)});
+         db.run("BEGIN IMMEDIATE");
+         console.log("locked");
+         await Bun.sleep(400);
+         db.run("COMMIT");`,
+      ],
+      { stdout: "pipe", stderr: "inherit" },
+    );
+    await proc.stdout.getReader().read();
+  }
+
+  test("both connections wait for another writer", async () => {
+    useStub();
+    initDb();
+    const file = join(process.env.SHIPLOG_CONFIG_DIR!, "cache.sqlite");
+    for (const db of [getDb(), getCacheDb()]) {
+      await lockBriefly(file);
+      db.$client.run("INSERT OR REPLACE INTO summaries VALUES ('h', 'pr', 's', 'p', 0)");
+    }
+  });
+
+  test("a failed commit write keeps the fetched PR-branch commit", async () => {
+    const fixture = buildFixture({ commits: 2, ownPulls: 1, perPull: 2, othersPulls: 0 });
+    fixture.commits[1]!.offBranch = true;
+    useStub({}, fixture);
+    initDb();
+    getDb().$client.run(
+      "CREATE TRIGGER no_commits BEFORE INSERT ON commits BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+
+    const result = await fetchContributions({
+      repos: [STUB_REPO],
+      from: "2026-01-01",
+      to: "2026-01-31",
+      scope: ["merged-prs", "direct-commits"],
+    });
+
+    expect(result.commits.map((c) => c.message)).toEqual(["Change number 0", "Change number 1"]);
+    expect(result.commits.every((c) => c.diff?.includes(c.sha))).toBe(true);
   });
 });
 

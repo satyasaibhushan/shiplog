@@ -9,6 +9,8 @@ interface StubCommit {
   date: string;
   /** PR numbers this commit is associated with. */
   pulls: number[];
+  /** Only on a PR branch, so the commit list omits it. */
+  offBranch?: boolean;
 }
 
 interface StubPull {
@@ -118,7 +120,7 @@ export function startGitHubStub(fixture: StubFixture, options: StubOptions = {})
 
     if (kind === "commits" && !id) {
       return url.searchParams.get("author") === STUB_USER
-        ? fixture.commits.map(commitSummary)
+        ? fixture.commits.filter((c) => !c.offBranch).map(commitSummary)
         : [];
     }
     if (kind === "commits") {

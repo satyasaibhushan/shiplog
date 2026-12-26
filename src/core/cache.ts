@@ -9,6 +9,10 @@ let _sqlite: Database | null = null;
 let _cacheDb: ReturnType<typeof drizzle> | null = null;
 let _cacheSqlite: Database | null = null;
 
+// The server and a scheduled `shiplog report` share the file, so wait for the
+// other writer instead of failing with SQLITE_BUSY.
+const BUSY_TIMEOUT = "PRAGMA busy_timeout = 5000";
+
 /**
  * Initialize the SQLite database and create tables if they don't exist.
  * Called once on startup — subsequent calls return the cached instance.
@@ -68,6 +72,7 @@ export function initDb() {
     }
   };
 
+  run("busy_timeout", BUSY_TIMEOUT);
   run("journal_mode", "PRAGMA journal_mode = WAL");
 
   run(
@@ -267,6 +272,7 @@ export function getCacheDb() {
   if (!_cacheDb) {
     getDb(); // creates the schema
     _cacheSqlite = new Database(getDbPath());
+    _cacheSqlite.run(BUSY_TIMEOUT);
     _cacheSqlite.run("PRAGMA synchronous = NORMAL");
     _cacheDb = drizzle(_cacheSqlite, { schema });
   }
