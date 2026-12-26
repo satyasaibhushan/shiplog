@@ -119,7 +119,7 @@ async function pooledFetch(url: string, init: RequestInit): Promise<Response> {
   } catch (err) {
     if (init.signal?.aborted) throw err;
     const response = await fetch(url, init);
-    // Only a working HTTP/1.1 request proves HTTP/2 was the problem.
+    // HTTP/1.1 worked where HTTP/2 just failed, so stay on it.
     http2Unavailable = true;
     return response;
   }
@@ -324,7 +324,10 @@ export async function githubGet(
 async function getUrl(url: string, endpoint: string, cache: boolean) {
   const cached = cache ? readCached(url) : undefined;
   const response = await request(url, { endpoint, etag: cached?.etag });
-  if (response.status === 304 && cached) return { text: cached.body, link: cached.link };
+  if (response.status === 304 && cached) {
+    // The body is unchanged, but a later page may have appeared since.
+    return { text: cached.body, link: response.headers.get("link") ?? cached.link };
+  }
 
   const etag = response.headers.get("etag");
   const link = response.headers.get("link");

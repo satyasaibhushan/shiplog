@@ -148,6 +148,25 @@ describe("REST requests", () => {
     expect(requests[1]!.headers.get("if-none-match")).toBeTruthy();
   });
 
+  test("see a page added behind an unchanged first page", async () => {
+    let pages = 1;
+    useStub({
+      intercept: (request, url) => {
+        if (url.pathname !== "/user/repos") return undefined;
+        if (url.searchParams.get("page") === "2") return Response.json([2]);
+        const headers: Record<string, string> = { etag: '"same"' };
+        if (pages > 1) headers.link = `<${url.origin}/user/repos?page=2>; rel="next"`;
+        return request.headers.get("if-none-match")
+          ? new Response(null, { status: 304, headers })
+          : Response.json([1], { headers });
+      },
+    });
+
+    expect(await githubGetAll<number>("/user/repos", "repos")).toEqual([1]);
+    pages = 2;
+    expect(await githubGetAll<number>("/user/repos", "repos")).toEqual([1, 2]);
+  });
+
   test("do not ETag-cache commit details, which SQLite already holds", async () => {
     const fixture = buildFixture();
     const { requests } = useStub({}, fixture);
