@@ -10,7 +10,7 @@
 // the JSON tree stays in sync with SQLite.
 
 import { randomUUID } from "crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "./cache.ts";
 import * as schema from "../db/schema.ts";
 import {
@@ -734,9 +734,6 @@ function toStoredSummaryVersion(v: SummaryVersionRecord): StoredSummaryVersion {
     createdAt: new Date(v.createdAt).toISOString(),
   };
 }
-
-// Suppress unused import warning — kept for future loadMany() usage.
-export const _unused = { inArray };
 
 /** Refresh membership for a stable period rollup as more daily logs arrive. */
 export async function setRollupLogs(id: string, logIds: string[]): Promise<void> {
