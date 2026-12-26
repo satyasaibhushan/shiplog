@@ -1,8 +1,7 @@
 import { Hono } from "hono";
-import { serveStatic } from "hono/bun";
 import { $ } from "bun";
 import open from "open";
-import { join, relative } from "path";
+import { assetPath } from "../core/assets.ts";
 import { checkModelBridge } from "../core/model-bridge.ts";
 import { getProviderStatus } from "../core/provider-status.ts";
 import { reposRouter } from "./routes/repos.ts";
@@ -15,14 +14,10 @@ import { chatRouter } from "./routes/chat.ts";
 import { staleRouter } from "./routes/stale.ts";
 import { providersRouter } from "./routes/providers.ts";
 
-// Hono's `serveStatic` resolves paths against process.cwd(), which breaks
-// when `shiplog` is launched from any directory other than the repo root.
-// Anchor to the built `dist/web` alongside the source, expressed relative to
-// cwd so Hono's resolver still reaches it.
-const WEB_DIR_ABS = join(import.meta.dir, "../../dist/web");
-function webAsset(name: string): string {
-  const rel = relative(process.cwd(), join(WEB_DIR_ABS, name));
-  return rel.startsWith(".") ? rel : `./${rel}`;
+async function serveWebAsset(name: string): Promise<Response> {
+  const file = Bun.file(assetPath(`dist/web/${name}`));
+  if (!(await file.exists())) return new Response("404 Not Found", { status: 404 });
+  return new Response(file);
 }
 
 interface ServerOptions {
@@ -92,11 +87,11 @@ export async function startServer({ port, noBrowser }: ServerOptions): Promise<v
   app.route("/api/providers", providersRouter);
 
   // Static files (bundled frontend)
-  app.use("/main.js", serveStatic({ path: webAsset("main.js") }));
-  app.use("/styles.css", serveStatic({ path: webAsset("styles.css") }));
+  app.get("/main.js", () => serveWebAsset("main.js"));
+  app.get("/styles.css", () => serveWebAsset("styles.css"));
 
   // SPA fallback — serve index.html for all non-API, non-asset routes
-  app.get("*", serveStatic({ path: webAsset("index.html") }));
+  app.get("*", () => serveWebAsset("index.html"));
 
   const url = `http://localhost:${port}`;
   console.log(`\n  shiplog is running at ${url}\n`);

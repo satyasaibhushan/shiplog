@@ -20,6 +20,8 @@
   "files": [
     "src/",
     "dist/",
+    "!dist/shiplog",
+    "!dist/binary-entry.ts",
     "prompts/",
     "package.json",
     "tsconfig.json"
@@ -39,6 +41,7 @@
     "format": "prettier --write src/",
     "check": "bun run typecheck && bun run lint && bun run build",
     "prepublishOnly": "bun run build:all",
+    "build:binary": "bun run build:all && bunx bun@1.4.0 scripts/build-binary.ts",
     "build:hosted": "next build",
     "dev:hosted": "next dev",
     "typecheck:hosted": "tsc --project tsconfig.hosted.json --noEmit",

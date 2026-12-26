@@ -258,6 +258,21 @@ export PATH="$BUN_INSTALL/bin:$PATH"
 
 Then reload your shell (`source ~/.zshrc`) or open a new terminal.
 
+### Standalone binary
+
+```bash
+bun run build:binary   # writes dist/shiplog, about 85 MB
+```
+
+The executable carries the web UI and prompt templates, so it runs from any
+directory without Bun or `node_modules`. `git`, `gh` and ModelBridge are still
+used from the machine. It does not read `.env` or `bunfig.toml` from the
+directory it runs in.
+
+The build compiles with a pinned Bun 1.4.0, fetched by `bunx` on first use,
+because the runtime is nearly all of the file and other releases are much
+larger. It targets the platform it is built on.
+
 ## Demo capture
 
 The README GIF, video and poster come from `docs/demo/capture.ts`, which drives the real web UI in Chromium:

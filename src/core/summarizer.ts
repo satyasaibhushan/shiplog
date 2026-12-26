@@ -1,7 +1,7 @@
 import { reportWindow, type ReportTimezone } from "./report-period.ts";
 // Phase 4: LLM Summarization — Map-Reduce Pipeline
 
-import { join } from "path";
+import { assetPath } from "./assets.ts";
 import { eq } from "drizzle-orm";
 import { getDb } from "./cache.ts";
 import * as schema from "../db/schema.ts";
@@ -58,7 +58,6 @@ export interface SummarizationProgress {
 
 // ── Constants ──
 
-const PROMPTS_DIR = join(import.meta.dir, "../../prompts");
 const MAX_DIFF_INPUT = 120_000; // ~120KB max diff text per LLM call
 const LLM_TIMEOUT = 120_000; // 2 minutes per LLM call
 const MAP_CONCURRENCY = 3; // Concurrent LLM calls during MAP phase
@@ -73,7 +72,7 @@ export async function resolveProvider(provider: LLMProvider): Promise<SupportedL
  * Load a prompt template from the prompts/ directory.
  */
 async function loadTemplate(name: string): Promise<string> {
-  const file = Bun.file(join(PROMPTS_DIR, `${name}.txt`));
+  const file = Bun.file(assetPath(`prompts/${name}.txt`));
   if (!(await file.exists())) {
     throw new Error(`Prompt template not found: ${name}.txt`);
   }

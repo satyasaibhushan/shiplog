@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { parseArgs } from "util";
+import pkg from "../../package.json" with { type: "json" };
 import { startServer } from "../server/index.ts";
 import { checkDependencies } from "./setup.ts";
 import { loadConfig, mergeSharedConfig, saveConfig, type ShiplogConfig } from "./config.ts";
@@ -53,7 +54,6 @@ const { values, positionals } = parseArgs({
 const subcommand = positionals[0];
 
 if (values.version) {
-  const pkg = await Bun.file("package.json").json();
   console.log(`shiplog v${pkg.version}`);
   process.exit(0);
 }
