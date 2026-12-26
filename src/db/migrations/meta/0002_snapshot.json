@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "2692620f-a253-4283-9ea4-c4a6d16940df",
+  "id": "201ebb4e-140b-472b-9b5e-dee467bf58ce",
   "prevId": "e2addd65-266f-41c0-ab56-1a12be621f69",
   "tables": {
     "commits": {
@@ -136,7 +136,14 @@
         "url": {
           "name": "url",
           "type": "text",
-          "primaryKey": true,
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "credential": {
+          "name": "credential",
+          "type": "text",
+          "primaryKey": false,
           "notNull": true,
           "autoincrement": false
         },
@@ -171,7 +178,15 @@
       },
       "indexes": {},
       "foreignKeys": {},
-      "compositePrimaryKeys": {},
+      "compositePrimaryKeys": {
+        "http_cache_url_credential_pk": {
+          "columns": [
+            "url",
+            "credential"
+          ],
+          "name": "http_cache_url_credential_pk"
+        }
+      },
       "uniqueConstraints": {},
       "checkConstraints": {}
     },

@@ -13,7 +13,13 @@ import {
   getRateLimit,
 } from "./retry.ts";
 import { persistPR } from "./git-sync.ts";
-import { getGitHubToken, githubGet, githubGetAll } from "./github-http.ts";
+import {
+  GH_CLI_CREDENTIAL,
+  getGitHubCredential,
+  getGitHubToken,
+  githubGet,
+  githubGetAll,
+} from "./github-http.ts";
 import {
   PR_BATCH_SIZE,
   batchPullRequests,
@@ -153,7 +159,7 @@ const MAX_ORPHAN_PR_CHECKS_PER_REPO = 200;
 
 // ── Low-Level Helpers ──
 
-let _cachedUsername: string | null = null;
+let _cachedUser: { credential: string; login: string } | null = null;
 let _cachedGitEmail: string | null | undefined = undefined; // undefined = not checked yet
 
 /**
@@ -413,13 +419,23 @@ async function mapWithConcurrency<T, R>(
 // ── Public API ──
 
 /**
- * Get the authenticated GitHub username. Cached after first call.
+ * Get the authenticated GitHub username. Cached per credential.
  */
 export async function getAuthenticatedUser(): Promise<string> {
-  if (_cachedUsername) return _cachedUsername;
-  const user = await ghApi<{ login: string }>("/user");
-  _cachedUsername = user.login;
-  return _cachedUsername;
+  let credential = await getGitHubCredential();
+  if (_cachedUser?.credential === credential) return _cachedUser.login;
+
+  let login: string;
+  if (credential === GH_CLI_CREDENTIAL) {
+    login = (await ghApi<{ login: string }>("/user")).login;
+  } else {
+    // Label the login with the token that was answered, which a 401 may change.
+    const user = await githubGet("/user", "GET /user");
+    credential = user.credential;
+    login = parseJsonStrict<{ login: string }>(user.text, "GET /user").login;
+  }
+  _cachedUser = { credential, login };
+  return login;
 }
 
 /**

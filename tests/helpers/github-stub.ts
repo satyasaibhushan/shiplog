@@ -70,12 +70,18 @@ export interface StubRequest {
   headers: Headers;
   body: string;
   status: number;
+  /** When it arrived, on the `performance.now()` clock. */
+  at: number;
 }
 
 export interface StubOptions {
   latencyMs?: number;
   /** Answer a request yourself; return undefined to let the stub handle it. */
-  intercept?: (request: Request, url: URL, body: string) => Response | undefined;
+  intercept?: (
+    request: Request,
+    url: URL,
+    body: string,
+  ) => Response | undefined | Promise<Response | undefined>;
 }
 
 const pullStats = (number: number) => ({
@@ -175,11 +181,12 @@ export function startGitHubStub(fixture: StubFixture, options: StubOptions = {})
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
+      const at = performance.now();
       const url = new URL(request.url);
       const body = await request.text();
       if (options.latencyMs) await Bun.sleep(options.latencyMs);
 
-      let response = options.intercept?.(request, url, body);
+      let response = await options.intercept?.(request, url, body);
       if (!response) {
         const data =
           url.pathname === "/graphql"
@@ -202,6 +209,7 @@ export function startGitHubStub(fixture: StubFixture, options: StubOptions = {})
         headers: request.headers,
         body,
         status: response.status,
+        at,
       });
       return response;
     },

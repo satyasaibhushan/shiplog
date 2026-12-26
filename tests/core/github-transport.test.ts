@@ -3,12 +3,21 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, chmodSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, getCacheDb, getDb, initDb } from "../../src/core/cache.ts";
+import { Database } from "bun:sqlite";
 import {
   __resetGitHubHttpForTests,
+  __useGitHubStubForTests,
+  createPooledFetch,
+  getGitHubToken,
   githubGet,
   githubGetAll,
 } from "../../src/core/github-http.ts";
-import { fetchCommitDetail, fetchContributions, fetchPullRequests } from "../../src/core/github.ts";
+import {
+  fetchCommitDetail,
+  fetchContributions,
+  fetchPullRequests,
+  getAuthenticatedUser,
+} from "../../src/core/github.ts";
 import { GitHubApiError } from "../../src/core/retry.ts";
 import {
   buildFixture,
@@ -23,7 +32,6 @@ const ENV_KEYS = [
   "GH_TOKEN",
   "GITHUB_TOKEN",
   "GH_HOST",
-  "SHIPLOG_GITHUB_API_URL",
   "SHIPLOG_CONFIG_DIR",
   "SHIPLOG_DATA_DIR",
 ] as const;
@@ -32,17 +40,44 @@ const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]
 const root = mkdtempSync(join(tmpdir(), "shiplog-transport-"));
 let stub: ReturnType<typeof startGitHubStub> | undefined;
 
-/** Fresh cache and token state, pointed at a new stub. */
-function useStub(options: StubOptions = {}, fixture = buildFixture()) {
+type TokenSource = Parameters<typeof __useGitHubStubForTests>[0]["token"];
+
+/** Fresh cache and token state, pointed at a new stub with a made-up token. */
+function useStub(
+  options: StubOptions = {},
+  fixture = buildFixture(),
+  token: TokenSource = () => "test-token",
+) {
   stub?.stop();
   stub = startGitHubStub(fixture, options);
   const dir = mkdtempSync(join(root, "case-"));
   closeDb();
   process.env.SHIPLOG_CONFIG_DIR = join(dir, "config");
   process.env.SHIPLOG_DATA_DIR = join(dir, "data");
-  process.env.SHIPLOG_GITHUB_API_URL = stub.url;
+  __useGitHubStubForTests({ origin: stub.url, token });
   return stub;
 }
+
+/** A token source the test can rotate, counting how often it is asked. */
+function rotating(initial: string) {
+  const state = { token: initial, calls: 0 };
+  return Object.assign(state, {
+    source: () => {
+      state.calls++;
+      return state.token;
+    },
+  });
+}
+
+const bearer = (request: Request) => request.headers.get("authorization")?.slice("Bearer ".length);
+
+/** Answer 401 to every token but the currently accepted one. */
+const onlyAccept = (accepted: () => string): StubOptions => ({
+  intercept: (request) =>
+    bearer(request) === accepted()
+      ? undefined
+      : Response.json({ message: "Bad credentials" }, { status: 401 }),
+});
 
 /** A `gh` whose only job is `auth token`, reading the token from a file. */
 function useTokenFromGh(initial: string) {
@@ -59,12 +94,7 @@ function useTokenFromGh(initial: string) {
   );
   chmodSync(shim, 0o755);
   process.env.PATH = `${join(dir, "bin")}:${savedEnv.PATH}`;
-  delete process.env.GH_TOKEN;
-  delete process.env.GITHUB_TOKEN;
-  return {
-    rotate: (token: string) => writeFileSync(tokenFile, token),
-    calls: () => readFileSync(calls, "utf8").length / 2,
-  };
+  return { calls: () => readFileSync(calls, "utf8").length / 2 };
 }
 
 async function failure(promise: Promise<unknown>): Promise<GitHubApiError> {
@@ -78,7 +108,8 @@ async function failure(promise: Promise<unknown>): Promise<GitHubApiError> {
 
 beforeEach(() => {
   __resetGitHubHttpForTests({ retryBaseDelayMs: 1 });
-  process.env.GH_TOKEN = "test-token";
+  delete process.env.GH_TOKEN;
+  delete process.env.GITHUB_TOKEN;
   delete process.env.GH_HOST;
 });
 
@@ -129,15 +160,6 @@ describe("REST requests", () => {
     expect(server.requests).toHaveLength(3);
   });
 
-  test("never follow pagination to another origin", async () => {
-    useStub({
-      intercept: () =>
-        Response.json([], { headers: { link: '<https://example.test/next>; rel="next"' } }),
-    });
-    const error = await failure(githubGetAll("/user/repos", "repos"));
-    expect(error.message).toContain("Refusing to follow pagination");
-  });
-
   test("revalidate with the stored ETag and reuse the body on 304", async () => {
     const { requests } = useStub();
     const first = await githubGet("/user", "GET /user");
@@ -165,7 +187,53 @@ describe("REST requests", () => {
     expect(await githubGetAll<number>("/user/repos", "repos")).toEqual([1]);
     pages = 2;
     expect(await githubGetAll<number>("/user/repos", "repos")).toEqual([1, 2]);
+    const link = getDb()
+      .$client.query("SELECT link FROM http_cache WHERE url LIKE '%/user/repos'")
+      .get() as { link: string };
+    expect(link.link).toContain('page=2>; rel="next"');
   });
+
+  test.each([
+    ["a full page", "?per_page=2", [200, 304, 200]],
+    ["a short page", "?per_page=3", [200, 304]],
+  ])("refetch after a 304 without Link only for %s", async (_name, query, statuses) => {
+    const { requests } = useStub({
+      intercept: (request) =>
+        request.headers.get("if-none-match")
+          ? new Response(null, { status: 304 })
+          : Response.json([1, 2], { headers: { etag: '"same"' } }),
+    });
+
+    await githubGetAll("/user/repos" + query, "repos");
+    expect(await githubGetAll<number>("/user/repos" + query, "repos")).toEqual([1, 2]);
+    expect(requests.map((r) => r.status)).toEqual(statuses);
+  });
+
+  test("reject a next link that loops back", async () => {
+    const { requests } = useStub({
+      intercept: (_request, url) => {
+        const page = url.searchParams.get("page") === "2" ? 1 : 2;
+        const link = `<${url.origin}/user/repos?page=${page}>; rel="next"`;
+        return Response.json([], { headers: { link } });
+      },
+    });
+    const error = await failure(githubGetAll("/user/repos?page=1", "repos"));
+    expect(error.message).toContain("Pagination loops back");
+    expect(requests).toHaveLength(2);
+  });
+
+  test("give up after the page cap", async () => {
+    let page = 0;
+    const { requests } = useStub({
+      intercept: (_request, url) => {
+        const link = `<${url.origin}/user/repos?page=${++page + 1}>; rel="next"`;
+        return Response.json([page], { headers: { link } });
+      },
+    });
+    const error = await failure(githubGetAll("/user/repos", "repos"));
+    expect(error.message).toContain("More than 500 pages");
+    expect(requests).toHaveLength(500);
+  }, 30_000);
 
   test("do not ETag-cache commit details, which SQLite already holds", async () => {
     const fixture = buildFixture();
@@ -216,6 +284,7 @@ describe("errors", () => {
   });
 
   test("retry a 429 without timing headers", async () => {
+    __resetGitHubHttpForTests({ retryBaseDelayMs: 1, untimedLimitPauseMs: 5 });
     let count = 0;
     useStub({
       intercept: () =>
@@ -223,6 +292,76 @@ describe("errors", () => {
     });
     await githubGet("/user", "GET /user");
     expect(count).toBe(3);
+  });
+
+  const untimed = () =>
+    Response.json({ message: "You have exceeded a secondary rate limit" }, { status: 403 });
+
+  test("hold back for a minute when a limit comes without timing", async () => {
+    const { requests } = useStub({ intercept: untimed });
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 1200);
+
+    const started = performance.now();
+    await expect(githubGet("/user", "GET /user", { signal: abort.signal })).rejects.toThrow(
+      "aborted",
+    );
+    // Ordinary backoff would have retried well within this; aborting also ends the wait.
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(requests).toHaveLength(1);
+  });
+
+  test("send again once the untimed pause is over", async () => {
+    __resetGitHubHttpForTests({ retryBaseDelayMs: 1, untimedLimitPauseMs: 700 });
+    let limited = false;
+    const { requests } = useStub({
+      intercept: () => (limited ? undefined : ((limited = true), untimed())),
+    });
+
+    await githubGet("/user", "GET /user");
+    expect(requests[1]!.at - requests[0]!.at).toBeGreaterThanOrEqual(650);
+  });
+
+  test("respect a shared pause that was extended during the wait", async () => {
+    const limit = (seconds: string) =>
+      Response.json(
+        { message: "secondary rate limit" },
+        { status: 403, headers: { "retry-after": seconds } },
+      );
+    const seen = new Set<string>();
+    const { requests } = useStub({
+      intercept: async (_request, url) => {
+        if (seen.has(url.pathname)) return Response.json({});
+        seen.add(url.pathname);
+        if (url.pathname === "/a") return limit("1");
+        await Bun.sleep(600);
+        return limit("2");
+      },
+    });
+
+    await Promise.all([githubGet("/a", "GET /a"), githubGet("/b", "GET /b")]);
+    const [first, retried] = requests.filter((r) => r.path === "/a");
+    // Due after 1s, but /b pushed the shared deadline to about 2.6s.
+    expect(retried!.at - first!.at).toBeGreaterThanOrEqual(2400);
+  }, 15_000);
+
+  test("abort a request still queued for a slot without sending it", async () => {
+    const { requests } = useStub({
+      intercept: async () => {
+        await Bun.sleep(300);
+        return Response.json({});
+      },
+    });
+    const inFlight = Array.from({ length: 8 }, (_, i) => githubGet(`/busy/${i}`, "busy"));
+    const abort = new AbortController();
+    const queued = githubGet("/queued", "queued", { signal: abort.signal });
+    abort.abort();
+
+    await expect(queued).rejects.toThrow("aborted");
+    await Promise.all(inFlight);
+    await githubGet("/after", "after");
+    expect(requests.map((r) => r.path)).not.toContain("/queued");
+    expect(requests).toHaveLength(9);
   });
 
   test("fail at once, with the reset time, when the quota is gone for long", async () => {
@@ -273,43 +412,214 @@ describe("errors", () => {
   });
 });
 
-describe("token", () => {
-  const onlyAccept = (token: () => string): StubOptions => ({
-    intercept: (request) =>
-      request.headers.get("authorization") === `Bearer ${token()}`
-        ? undefined
-        : Response.json({ message: "Bad credentials" }, { status: 401 }),
-  });
-
+// These resolve real token sources and send nothing anywhere.
+describe("token resolution", () => {
   test("is asked of gh once per process", async () => {
-    const gh = useTokenFromGh("first");
-    useStub(onlyAccept(() => "first"));
-    await Promise.all(Array.from({ length: 10 }, () => githubGet("/user", "GET /user")));
-    await githubGet("/user", "GET /user");
+    const gh = useTokenFromGh("from-gh");
+    const tokens = await Promise.all(Array.from({ length: 10 }, () => getGitHubToken()));
+    expect(await getGitHubToken()).toBe("from-gh");
+    expect(new Set(tokens)).toEqual(new Set(["from-gh"]));
     expect(gh.calls()).toBe(1);
   });
 
-  test("is resolved again once after a 401", async () => {
+  test("prefers GH_TOKEN, then GITHUB_TOKEN", async () => {
+    process.env.GITHUB_TOKEN = "actions";
+    expect(await getGitHubToken()).toBe("actions");
+    __resetGitHubHttpForTests();
+    process.env.GH_TOKEN = "cli";
+    expect(await getGitHubToken()).toBe("cli");
+  });
+
+  test("leaves Enterprise hosts to gh", async () => {
+    process.env.GH_TOKEN = "cli";
+    process.env.GH_HOST = "github.example.test";
+    expect(await getGitHubToken()).toBeNull();
+  });
+});
+
+describe("401", () => {
+  test("resolves the token again, once", async () => {
     let accepted = "first";
-    const gh = useTokenFromGh("first");
-    const { requests } = useStub(onlyAccept(() => accepted));
+    const token = rotating("first");
+    const { requests } = useStub(onlyAccept(() => accepted), buildFixture(), token.source);
     await githubGet("/user", "GET /user");
 
-    accepted = "second";
-    gh.rotate("second");
+    accepted = token.token = "second";
     await Promise.all(Array.from({ length: 4 }, () => githubGet("/user", "GET /user")));
 
-    expect(gh.calls()).toBe(2);
+    expect(token.calls).toBe(2);
     expect(requests.at(-1)!.headers.get("authorization")).toBe("Bearer second");
   });
 
-  test("that stays rejected is an auth error", async () => {
-    useTokenFromGh("revoked");
+  test("that persists is an auth error", async () => {
     const { requests } = useStub(onlyAccept(() => "something-else"));
     const error = await failure(githubGet("/user", "GET /user"));
     expect(error.kind).toBe("auth");
     expect(error.retryable).toBe(false);
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe("credentials stay with their origin", () => {
+  test("only a loopback stub can stand in for the API", () => {
+    for (const origin of ["https://api.github.com", "http://127.0.0.1.example.test:80"]) {
+      expect(() => __useGitHubStubForTests({ origin, token: () => "x" })).toThrow("127.0.0.1");
+    }
+  });
+
+  test("a redirect within the API is followed", async () => {
+    const { requests } = useStub({
+      intercept: (_request, url) =>
+        url.pathname === "/old"
+          ? new Response(null, { status: 301, headers: { location: "/user" } })
+          : undefined,
+    });
+    expect((await githubGet("/old", "GET /old")).text).toContain("octo");
+    expect(requests.map((r) => r.status)).toEqual([301, 200]);
+    expect(requests[1]!.headers.get("authorization")).toBe("Bearer test-token");
+  });
+
+  test.each([
+    ["redirect", 301, (to: string) => ({ location: `${to}/stolen` })],
+    ["pagination link", 200, (to: string) => ({ link: `<${to}/stolen>; rel="next"` })],
+  ])("a %s to another origin is never requested", async (_name, status, headers) => {
+    const other = startGitHubStub(buildFixture());
+    useStub({ intercept: () => new Response("[]", { status, headers: headers(other.url) }) });
+
+    const error = await failure(githubGetAll("/user/repos", "repos"));
+    expect(error.message).toContain("Refusing to send credentials");
+    expect(other.requests).toHaveLength(0);
+    other.stop();
+  });
+
+  test("a redirect loop is bounded", async () => {
+    const { requests } = useStub({
+      intercept: () => new Response(null, { status: 302, headers: { location: "/loop" } }),
+    });
+    const error = await failure(githubGet("/loop", "GET /loop"));
+    expect(error.message).toContain("Too many redirects");
+    expect(requests).toHaveLength(4);
+  });
+});
+
+describe("cached responses belong to a credential", () => {
+  // The worst case for a shared cache: every account's /user has the same ETag.
+  const sameEtag = (accepted?: () => string): StubOptions => ({
+    intercept: (request) => {
+      const token = bearer(request)!;
+      if (accepted && token !== accepted()) {
+        return Response.json({ message: "Bad credentials" }, { status: 401 });
+      }
+      const headers = { etag: '"same"' };
+      return request.headers.get("if-none-match")
+        ? new Response(null, { status: 304, headers })
+        : Response.json({ login: `user-of-${token}` }, { headers });
+    },
+  });
+  const login = async () =>
+    (JSON.parse((await githubGet("/user", "GET /user")).text) as { login: string }).login;
+
+  test("another account never revalidates them", async () => {
+    const { url, requests } = useStub(sameEtag(), buildFixture(), () => "alice-token");
+    await login();
+    __useGitHubStubForTests({ origin: url, token: () => "bob-token" });
+
+    expect(await login()).toBe("user-of-bob-token");
+    expect(requests[1]!.headers.get("if-none-match")).toBeNull();
+    expect(await login()).toBe("user-of-bob-token");
+    expect(requests[2]!.status).toBe(304);
+  });
+
+  test("a token refreshed by a 401 does not reuse the old body", async () => {
+    let accepted = "old-token";
+    const token = rotating("old-token");
+    const { requests } = useStub(sameEtag(() => accepted), buildFixture(), token.source);
+    expect(await login()).toBe("user-of-old-token");
+
+    accepted = token.token = "new-token";
+    expect(await login()).toBe("user-of-new-token");
+    expect(requests.at(-1)!.headers.get("if-none-match")).toBeNull();
+  });
+
+  test("so does the authenticated username", async () => {
+    let accepted = "carol-token";
+    const token = rotating("carol-token");
+    useStub(sameEtag(() => accepted), buildFixture(), token.source);
+    expect(await getAuthenticatedUser()).toBe("user-of-carol-token");
+
+    accepted = token.token = "dan-token";
+    await githubGet("/user/orgs", "orgs");
+    expect(await getAuthenticatedUser()).toBe("user-of-dan-token");
+  });
+
+  test("a table keyed by URL alone is rebuilt", () => {
+    useStub();
+    const dir = process.env.SHIPLOG_CONFIG_DIR!;
+    mkdirSync(dir, { recursive: true });
+    const old = new Database(join(dir, "cache.sqlite"));
+    old.run(
+      "CREATE TABLE http_cache (url TEXT PRIMARY KEY, etag TEXT, link TEXT, body TEXT, updated_at INTEGER)",
+    );
+    old.run("INSERT INTO http_cache VALUES ('u', 'e', NULL, 'b', unixepoch())");
+    old.close();
+
+    const rows = initDb().$client.query("SELECT credential FROM http_cache").all();
+    expect(rows).toEqual([]);
+  });
+});
+
+describe("HTTP/2 fallback", () => {
+  const coded = (code: string) => Object.assign(new Error(code), { code });
+
+  function fakeFetch(fail: (url: string, protocol: string) => Error | undefined) {
+    const calls: string[] = [];
+    const pooled = createPooledFetch(async (url, init) => {
+      const { protocol } = init as { protocol: string };
+      calls.push(`${new URL(url).host} ${protocol}`);
+      const error = fail(url, protocol);
+      if (error) throw error;
+      return new Response("ok");
+    });
+    return { calls, get: (url: string) => pooled(url, {}) };
+  }
+
+  test.each([
+    "HTTP2Unsupported",
+    "ConnectionRefused",
+    "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+    "EPROTO",
+  ])("speaks HTTP/1.1 only to the origin that failed with %s", async (code) => {
+    const { calls, get } = fakeFetch((url, protocol) =>
+      url.includes("old.test") && protocol === "http2" ? coded(code) : undefined,
+    );
+    await get("https://old.test/a");
+    await get("https://old.test/b");
+    await get("https://new.test/a");
+
+    expect(calls).toEqual([
+      "old.test http2",
+      "old.test http1.1",
+      "old.test http1.1",
+      "new.test http2",
+    ]);
+  });
+
+  test("keeps offering HTTP/2 after an outage that HTTP/1.1 also hit", async () => {
+    let down = true;
+    const { calls, get } = fakeFetch(() => (down ? coded("ConnectionRefused") : undefined));
+    await expect(get("https://a.test/")).rejects.toThrow("ConnectionRefused");
+    down = false;
+    await get("https://a.test/");
+
+    expect(calls).toEqual(["a.test http2", "a.test http1.1", "a.test http2"]);
+  });
+
+  test("passes unrelated failures through without trying HTTP/1.1", async () => {
+    const { calls, get } = fakeFetch(() => coded("ECONNRESET"));
+    await expect(get("https://a.test/")).rejects.toThrow("ECONNRESET");
+    await expect(get("https://a.test/")).rejects.toThrow("ECONNRESET");
+
+    expect(calls).toEqual(["a.test http2", "a.test http2"]);
   });
 });
 
@@ -491,12 +801,9 @@ test("native transport matches gh-per-request output and is faster", async () =>
 
   const native = useStub();
   const viaHttp = await run();
-  const nativeRequests = native.requests.length;
 
-  const viaGhStub = useStub();
-  delete process.env.GH_TOKEN;
-  delete process.env.GITHUB_TOKEN;
-  __resetGitHubHttpForTests();
+  // No token keeps shiplog on `gh`, which the shim points at the stub.
+  const viaGhStub = useStub({}, buildFixture(), () => null);
   process.env.PATH = `${writeGhShim(join(root, "shim"), viaGhStub.url)}:${savedEnv.PATH}`;
   const viaGh = await run();
 
@@ -505,8 +812,13 @@ test("native transport matches gh-per-request output and is faster", async () =>
   expect(viaHttp.stats).toEqual(viaGh.stats);
   expect(viaHttp.commits).toHaveLength(100);
   expect(viaHttp.pulls).toHaveLength(24);
-  expect(viaGhStub.requests.length).toBe(167);
-  expect(nativeRequests).toBe(128);
+  // Leaving out the user and commit-list calls, which depend on what is already
+  // cached and on whether this checkout has a `git config user.email`.
+  const commitList = `/repos/${STUB_REPO}/commits?`;
+  const perItem = (server: typeof native) =>
+    server.requests.filter((r) => r.path !== "/user" && !r.path.startsWith(commitList)).length;
+  expect(perItem(viaGhStub)).toBe(165);
+  expect(perItem(native)).toBe(126);
   console.info(
     `    100 commits + 20 PRs: gh per request ${viaGh.ms.toFixed(0)}ms, native HTTP ${viaHttp.ms.toFixed(0)}ms`,
   );

@@ -1,13 +1,15 @@
 // Times one repo sync (100 commits, 20 PRs) against a local stub, comparing a
 // `gh` subprocess per request with native HTTP, and checks both return the same
-// data. Never talks to GitHub.
+// data. Never talks to GitHub: the native runs carry a dummy token to the stub
+// and the `gh` runs go through a shim that rewrites every URL to it.
 //
 //   bun scripts/bench-github-sync.ts [--latency ms] [--runs n] [--curl]
 //     [--baseline /path/to/older/src/core/github.ts]
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { buildFixture, startGitHubStub, STUB_REPO } from "../tests/helpers/github-stub.ts";
 import { writeGhShim } from "../tests/helpers/gh-shim.ts";
@@ -20,10 +22,22 @@ const { values } = parseArgs({
     curl: { type: "boolean", default: false },
     baseline: { type: "string" },
     child: { type: "string" },
+    // Internal, set for the child: where its requests go and with what.
+    stub: { type: "string" },
+    "dummy-token": { type: "string" },
   },
 });
 
 if (values.child) {
+  // Older baselines have no transport of their own and only ever run `gh`.
+  const transport = join(dirname(values.child), "github-http.ts");
+  if (existsSync(transport)) {
+    const { __useGitHubStubForTests } = (await import(
+      transport
+    )) as typeof import("../src/core/github-http.ts");
+    const token = values["dummy-token"] || null;
+    __useGitHubStubForTests?.({ origin: values.stub!, token: () => token });
+  }
   const { fetchContributions } = (await import(
     values.child
   )) as typeof import("../src/core/github.ts");
@@ -70,24 +84,29 @@ async function sync(dir: string, module: string, token: string) {
     GIT_CONFIG_NOSYSTEM: "1",
     GH_CONFIG_DIR: join(dir, "gh"),
     GH_NO_UPDATE_NOTIFIER: "1",
-    GH_TOKEN: token,
+    // Real `gh` insists on some token even for a custom URL. Nothing here is
+    // ever a real one.
+    GH_TOKEN: "",
     GITHUB_TOKEN: "",
+    GH_ENTERPRISE_TOKEN: "bench",
     GH_HOST: "",
-    SHIPLOG_GITHUB_API_URL: stub.url,
     SHIPLOG_CONFIG_DIR: join(dir, "config"),
     SHIPLOG_DATA_DIR: join(dir, "data"),
   };
-  // Real `gh` insists on some token even for a custom URL; the shim's refusal
-  // of `gh auth token` is what keeps shiplog on the subprocess path.
-  if (!token) delete env.GH_TOKEN;
-  if (!token && realGh) env.GH_ENTERPRISE_TOKEN = "bench";
   const before = stub.requests.length;
-  const proc = Bun.spawn([process.execPath, import.meta.path, "--child", module], {
-    cwd: root,
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      import.meta.path,
+      "--child",
+      module,
+      "--stub",
+      stub.url,
+      "--dummy-token",
+      token,
+    ],
+    { cwd: root, env, stdout: "pipe", stderr: "pipe" },
+  );
   const [out, err] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

@@ -220,14 +220,21 @@ export function initDb() {
     )`,
   );
 
+  // Entries keyed by URL alone cannot say whose they are, so drop them.
+  const cacheColumns = _sqlite.query("PRAGMA table_info(http_cache)").all() as { name: string }[];
+  if (cacheColumns.length > 0 && !cacheColumns.some((c) => c.name === "credential")) {
+    run("http_cache reset", "DROP TABLE http_cache");
+  }
   run(
     "http_cache table",
     `CREATE TABLE IF NOT EXISTS http_cache (
-      url TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      credential TEXT NOT NULL,
       etag TEXT NOT NULL,
       link TEXT,
       body TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (url, credential)
     )`,
   );
   // Entries for date ranges nobody revisits would otherwise pile up.
