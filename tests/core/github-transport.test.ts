@@ -342,6 +342,65 @@ describe("GraphQL batching", () => {
     expect(requests.filter((r) => perPull(r.path))).toHaveLength(40);
   });
 
+  test("leaves the PR behind a direct commit to REST", async () => {
+    const { requests } = useStub();
+    await fetchContributions({
+      repos: [STUB_REPO],
+      from: "2026-01-01",
+      to: "2026-01-31",
+      scope: ["merged-prs", "direct-commits"],
+    });
+
+    const lookups = requests.filter((r) => /\/commits\/\w+\/pulls/.test(r.path));
+    expect(lookups).toHaveLength(20);
+    expect(requests.filter((r) => r.path === "/graphql")).toHaveLength(1);
+  });
+
+  test("a null field sends only that PR, and only that half, back to REST", async () => {
+    const fixture = buildFixture({ ownPulls: 4 });
+    useStub({}, fixture);
+    const expected = await prs();
+
+    const nodes = (number: number) =>
+      fixture.pulls[number - 1]!.commits.map((oid) => ({
+        commit: {
+          oid,
+          author: { name: "Octo Cat", email: "octo@example.test", user: { login: "octo" } },
+        },
+      }));
+    const size = (number: number) => ({
+      additions: number * 10,
+      deletions: number,
+      changedFiles: 2,
+    });
+    const page = (value: unknown) => ({ pageInfo: { hasNextPage: false }, nodes: value });
+    const repository = {
+      // No git author on one commit, no commit connection, a null node.
+      p1: { ...size(1), commits: page([{ commit: { oid: "x", author: null } }]) },
+      p2: { ...size(2), commits: null },
+      p3: { ...size(3), commits: page([null]) },
+      p4: { ...size(4), additions: null, commits: page(nodes(4)) },
+    };
+    const { requests } = useStub(
+      {
+        intercept: (_request, url) =>
+          url.pathname === "/graphql" ? Response.json({ data: { repository } }) : undefined,
+      },
+      fixture,
+    );
+
+    expect(await prs()).toEqual(expected);
+    const asked = requests.map((r) => r.path.split("?")[0]!).filter(perPull);
+    expect(asked.sort()).toEqual(
+      [
+        `/repos/${STUB_REPO}/pulls/1/commits`,
+        `/repos/${STUB_REPO}/pulls/2/commits`,
+        `/repos/${STUB_REPO}/pulls/3/commits`,
+        `/repos/${STUB_REPO}/pulls/4`,
+      ].sort(),
+    );
+  });
+
   test("asks REST for a PR with more commits than one page", async () => {
     const node = {
       additions: 1,
@@ -447,7 +506,7 @@ test("native transport matches gh-per-request output and is faster", async () =>
   expect(viaHttp.commits).toHaveLength(100);
   expect(viaHttp.pulls).toHaveLength(24);
   expect(viaGhStub.requests.length).toBe(167);
-  expect(nativeRequests).toBe(105);
+  expect(nativeRequests).toBe(128);
   console.info(
     `    100 commits + 20 PRs: gh per request ${viaGh.ms.toFixed(0)}ms, native HTTP ${viaHttp.ms.toFixed(0)}ms`,
   );

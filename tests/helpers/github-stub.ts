@@ -168,28 +168,6 @@ export function startGitHubStub(fixture: StubFixture, options: StubOptions = {})
         },
       };
     }
-    for (const [, alias, sha] of query.matchAll(/(c\d+): object\(oid: "(\w+)"\)/g)) {
-      const commit = commitBySha.get(sha!);
-      repository[alias!] = commit
-        ? {
-            associatedPullRequests: {
-              nodes: commit.pulls.map((n) => {
-                const p = pullByNumber.get(n)!;
-                return {
-                  number: p.number,
-                  title: p.title,
-                  state: "MERGED",
-                  mergedAt: p.mergedAt,
-                  createdAt: p.createdAt,
-                  author: { login: p.author },
-                  repository: { nameWithOwner: STUB_REPO },
-                  ...graphqlSize(p.number),
-                };
-              }),
-            },
-          }
-        : null;
-    }
     return { data: { repository } };
   }
 

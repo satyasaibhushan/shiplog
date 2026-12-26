@@ -16,10 +16,8 @@ import { persistPR } from "./git-sync.ts";
 import { getGitHubToken, githubGet, githubGetAll } from "./github-http.ts";
 import {
   PR_BATCH_SIZE,
-  batchCommitPulls,
   batchPullRequests,
   type BatchedPullRequest,
-  type CommitPull,
   type RestPrCommit,
 } from "./github-batch.ts";
 import type { StoredPR } from "./datastore.ts";
@@ -973,7 +971,6 @@ export async function resolveOrphanCommitPRs(
       mergedAt?: string;
       shas: string[];
       openedByOther: boolean;
-      stats?: PullRequest["stats"];
     }
   >();
   let linkedToExisting = 0;
@@ -993,15 +990,20 @@ export async function resolveOrphanCommitPRs(
       );
     }
 
-    const batched = await batchCommitPulls(repo, sample.map((c) => c.sha));
-
     await mapWithConcurrency(
       sample,
       async (commit) => {
         try {
-          const prs =
-            batched.get(commit.sha) ??
-            (await ghApi<CommitPull[]>(`/repos/${repo}/commits/${commit.sha}/pulls`));
+          const prs = await ghApi<
+            Array<{
+              number: number;
+              title: string;
+              state: string;
+              merged_at: string | null;
+              created_at: string;
+              user: { login: string };
+            }>
+          >(`/repos/${repo}/commits/${commit.sha}/pulls`);
 
           if (!Array.isArray(prs) || prs.length === 0) return;
 
@@ -1030,7 +1032,6 @@ export async function resolveOrphanCommitPRs(
               mergedAt: pr.merged_at ?? undefined,
               shas: [],
               openedByOther: pr.user?.login !== username,
-              stats: pr.stats,
             });
           }
           newPRs.get(prId)!.shas.push(commit.sha);
@@ -1067,20 +1068,18 @@ export async function resolveOrphanCommitPRs(
   const result: PullRequest[] = await mapWithConcurrency(
     newPRList,
     async ([prId, info]) => {
-      let stats: PullRequest["stats"] = info.stats;
+      let stats: PullRequest["stats"];
       try {
-        if (!stats) {
-          const detail = await ghApi<{
-            additions: number;
-            deletions: number;
-            changed_files: number;
-          }>(`/repos/${info.repo}/pulls/${info.number}`);
-          stats = {
-            additions: detail.additions,
-            deletions: detail.deletions,
-            changedFiles: detail.changed_files,
-          };
-        }
+        const detail = await ghApi<{
+          additions: number;
+          deletions: number;
+          changed_files: number;
+        }>(`/repos/${info.repo}/pulls/${info.number}`);
+        stats = {
+          additions: detail.additions,
+          deletions: detail.deletions,
+          changedFiles: detail.changed_files,
+        };
       } catch (err) {
         const gh = asGitHubApiError(err);
         if (gh?.isFatal) throw err;

@@ -117,7 +117,7 @@ GitHub REST + GraphQL endpoints (see "GitHub transport")
 - The token comes from `GH_TOKEN` / `GITHUB_TOKEN`, else one `gh auth token` per process, re-read once after a 401.
 - Requests use pooled `fetch` (HTTP/2 when the connection allows), at most 8 at a time, and wait out `Retry-After` pauses of up to a minute.
 - GET responses are revalidated by ETag from the `http_cache` table, and a 304 costs no primary rate limit. Commit details are immutable and already in `commits`, so they are not stored twice.
-- PR size and commits, and the PRs behind direct commits, are asked over GraphQL in batches. REST answers whatever a batch cannot.
+- PR size and commits are asked over GraphQL in batches, and REST answers whatever a batch cannot. Which PR a direct commit belongs to is always asked of REST, because GraphQL differs off the default branch.
 - With no token, or `GH_HOST` naming an Enterprise host, every request goes through a `gh api` subprocess instead.
 - `bun scripts/bench-github-sync.ts` compares the two paths against a local stub.
 

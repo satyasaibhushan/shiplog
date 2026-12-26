@@ -1,12 +1,13 @@
-// GraphQL batching for the per-PR and per-commit lookups that REST answers one
-// request at a time. An item is only returned when the answer is equivalent to
-// REST; anything missing from the result is the caller's cue to ask REST.
+// GraphQL batching for the per-PR lookups that REST answers one request at a
+// time. An item is only returned when the answer is equivalent to REST; anything
+// missing from the result is the caller's cue to ask REST. Which PR a commit
+// belongs to stays with REST: GraphQL answers that differently off the default
+// branch.
 
 import { getGitHubToken, githubGraphql, type GraphqlError } from "./github-http.ts";
 import { asGitHubApiError, warnOnError } from "./retry.ts";
 
 export const PR_BATCH_SIZE = 20;
-const COMMIT_BATCH_SIZE = 50;
 
 interface PrSize {
   additions: number;
@@ -21,22 +22,10 @@ export interface RestPrCommit {
   commit: { author: { name: string; email?: string } };
 }
 
+/** Either half may be absent, and is then asked of REST on its own. */
 export interface BatchedPullRequest {
-  stats: PrSize;
-  /** Absent when the PR has more commits than one page holds. */
-  commits?: RestPrCommit[];
-}
-
-/** Shaped like an entry of `GET /commits/{sha}/pulls`. */
-export interface CommitPull {
-  number: number;
-  title: string;
-  state: string;
-  merged_at: string | null;
-  created_at: string;
-  user: { login: string } | null;
-  /** The PR's size, which the batched query returns and REST does not. */
   stats?: PrSize;
+  commits?: RestPrCommit[];
 }
 
 /**
@@ -88,23 +77,47 @@ ${selections}
   return resolved;
 }
 
+type CommitNode = {
+  commit: {
+    oid: string;
+    author: {
+      name: string | null;
+      email: string | null;
+      user: { login: string } | null;
+    } | null;
+  } | null;
+} | null;
+
+type PullRequestNode = {
+  additions: number | null;
+  deletions: number | null;
+  changedFiles: number | null;
+  commits: { pageInfo: { hasNextPage: boolean }; nodes: CommitNode[] | null } | null;
+};
+
+/** The commits in REST's shape, or undefined when REST has to be asked. */
+function toRestCommits(commits: PullRequestNode["commits"]): RestPrCommit[] | undefined {
+  if (!commits?.nodes || commits.pageInfo.hasNextPage) return undefined;
+  const rest: RestPrCommit[] = [];
+  for (const node of commits.nodes) {
+    const commit = node?.commit;
+    if (!commit?.author) return undefined;
+    rest.push({
+      sha: commit.oid,
+      author: commit.author.user,
+      commit: {
+        author: { name: commit.author.name ?? "", email: commit.author.email ?? undefined },
+      },
+    });
+  }
+  return rest;
+}
+
 /** Size and commits for up to `PR_BATCH_SIZE` pull requests in one request. */
 export async function batchPullRequests(
   repo: string,
   numbers: number[],
 ): Promise<Map<number, BatchedPullRequest>> {
-  type Node = PrSize & {
-    commits: {
-      pageInfo: { hasNextPage: boolean };
-      nodes: Array<{
-        commit: {
-          oid: string;
-          author: { name: string | null; email: string | null; user: { login: string } | null };
-        };
-      }>;
-    };
-  };
-
   const wanted = numbers.filter((n) => Number.isSafeInteger(n)).slice(0, PR_BATCH_SIZE);
   const resolved = await queryRepository(
     repo,
@@ -118,91 +131,15 @@ export async function batchPullRequests(
 
   const result = new Map<number, BatchedPullRequest>();
   for (const n of wanted) {
-    const node = resolved.get(`p${n}`) as Node | undefined;
+    const node = resolved.get(`p${n}`) as PullRequestNode | undefined;
     if (!node) continue;
+    const { additions, deletions, changedFiles } = node;
     result.set(n, {
-      stats: {
-        additions: node.additions,
-        deletions: node.deletions,
-        changedFiles: node.changedFiles,
-      },
-      commits: node.commits.pageInfo.hasNextPage
-        ? undefined
-        : node.commits.nodes.map(({ commit }) => ({
-            sha: commit.oid,
-            author: commit.author.user,
-            commit: {
-              author: { name: commit.author.name ?? "", email: commit.author.email ?? undefined },
-            },
-          })),
-    });
-  }
-  return result;
-}
-
-/**
- * The pull request behind each commit. Commits linked to several PRs, or to a
- * PR in another repository, are left to REST so its choice of PR stands.
- */
-export async function batchCommitPulls(
-  repo: string,
-  shas: string[],
-): Promise<Map<string, CommitPull[]>> {
-  type Node = {
-    associatedPullRequests?: {
-      nodes: Array<
-        PrSize & {
-          number: number;
-          title: string;
-          state: "OPEN" | "CLOSED" | "MERGED";
-          mergedAt: string | null;
-          createdAt: string;
-          author: { login: string } | null;
-          repository: { nameWithOwner: string };
-        }
-      >;
-    } | null;
-  };
-
-  const result = new Map<string, CommitPull[]>();
-  const wanted = shas.filter((sha) => /^[0-9a-f]{7,64}$/i.test(sha));
-
-  for (let start = 0; start < wanted.length; start += COMMIT_BATCH_SIZE) {
-    const chunk = wanted.slice(start, start + COMMIT_BATCH_SIZE);
-    const resolved = await queryRepository(
-      repo,
-      new Map(
-        chunk.map((sha, i) => [
-          `c${i}`,
-          `object(oid: "${sha}") { ... on Commit { associatedPullRequests(first: 2) { nodes { number title state mergedAt createdAt additions deletions changedFiles author { login } repository { nameWithOwner } } } } }`,
-        ]),
-      ),
-    );
-    // Nothing resolved means GraphQL is not answering; stop asking it.
-    if (resolved.size === 0) break;
-
-    chunk.forEach((sha, i) => {
-      const nodes = (resolved.get(`c${i}`) as Node | undefined)?.associatedPullRequests?.nodes;
-      if (!nodes || nodes.length > 1) return;
-      if (nodes.some((pr) => pr.repository.nameWithOwner.toLowerCase() !== repo.toLowerCase())) {
-        return;
-      }
-      result.set(
-        sha,
-        nodes.map((pr) => ({
-          number: pr.number,
-          title: pr.title,
-          state: pr.state === "OPEN" ? "open" : "closed",
-          merged_at: pr.mergedAt,
-          created_at: pr.createdAt,
-          user: pr.author,
-          stats: {
-            additions: pr.additions,
-            deletions: pr.deletions,
-            changedFiles: pr.changedFiles,
-          },
-        })),
-      );
+      stats:
+        additions != null && deletions != null && changedFiles != null
+          ? { additions, deletions, changedFiles }
+          : undefined,
+      commits: toRestCommits(node.commits),
     });
   }
   return result;
